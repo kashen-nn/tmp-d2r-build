@@ -6527,7 +6527,7 @@ static pq_item g_pq[PQ];
 static uint64_t g_pq_in;
 static int present_now(const tex_t *, double, uint64_t, uint64_t, const int[4], id<CAMetalDrawable>, double);
 
-// 软节拍（模式 3，30 / 40 / 50 / 55 锁定档）：显示节拍保持屏幕全速刷新，节拍回调按目标间隔放行——未到应出图时刻的拍不取帧；
+// 软节拍（模式 3，模式 1 一律走它，含目标 60 与 30 / 40 / 50 / 55 锁定档）：显示节拍保持屏幕全速刷新，节拍回调按目标间隔放行——未到应出图时刻的拍不取帧；
 // 迟到的帧在下一个刷新拍立即上屏，应出图时刻按这次实际出图顺延重排（迟到只付一个刷新周期，不再等整槽 25 / 33.3 ms）。
 // g_pace_soft 由 link_sync 在模式对齐时写（模式 3 = 1）；g_pace_due / g_pace_tgt 只在节拍线程读写。
 // Soft pacing (mode 3, 30 / 40 / 50 / 55 locks): the display link keeps running at full screen refresh and the callback admits frames
@@ -6614,7 +6614,7 @@ static CAFrameRateRange link_range(int mode) {   // 1 按目标整除档（mtl_p
     if (mode == 2) return CAFrameRateRangeMake(60, 120, 120);
     if (mode == 3) { float rf = (float)mtl_display_refresh(); if (rf <= 0) rf = 120; return CAFrameRateRangeMake(rf, rf, rf); }
     float r = (float)mtl_pace_hz(); return CAFrameRateRangeMake(r, r, r); }
-static int g_link_mode = 1;   // 节拍对象当前的模式：1 / 2 同 g_dm_present_link，3 = 低于 60 的锁定档软节拍（30 省电 / 40 稳帧：节拍保持全速刷新，回调按 mtl_pace_hz 的目标间隔放行） | Current mode of the display link object: 1 / 2 same as g_dm_present_link, 3 = sub-60 lock soft pacing (30 power saving / 40 steady: the link stays at full refresh, the callback admits by the mtl_pace_hz target interval)
+static int g_link_mode = 1;   // 节拍对象当前的模式：2 同 g_dm_present_link（120 Hz 测试档），3 = 软节拍（模式 1 一律对齐到此，含目标 60：节拍保持全速刷新，回调按 mtl_pace_hz 的目标间隔放行） | Current mode of the display link object: 2 as in g_dm_present_link (120 Hz test tier), 3 = soft pacing (mode 1 always aligns here, including a 60 target: the link stays at full refresh, the callback admits by the mtl_pace_hz target interval)
 static void *link_main(void *arg) {   // 显示节拍线程：切到节拍模式时起，切回 0 时退出 | Display link thread: started when switching to display-link mode, exits when switching back to 0
     (void)arg;
     pthread_setname_np("nvn-present-link");
@@ -6639,7 +6639,7 @@ static void link_sync(void) {   // 游戏出图线程每帧调：把节拍对象
         MLOG("显示节拍：抢救期满，换回节拍模式 %d 再试（帧 %llu）", g_dm_present_link, (unsigned long long)atomic_load(&g_cur_frame)); }
     int want = g_dm_present_link;
     if (want < 0 || want > 2) { g_dm_present_link = applied == 3 ? 1 : applied; return; }
-    if (want && mtl_fps_target() != 60) want = 3;   // 低于 60 的锁定档（30 省电 / 40 稳帧 / 50 / 55 非整除试档）：软节拍——显示节拍保持屏幕全速刷新，回调按目标间隔放行（120 Hz 屏平均：30 = 每 4 次刷新、40 = 每 3 次刷新出一帧；迟到的帧只等下一个刷新拍，不再等整槽） | Sub-60 locks (30 power saving / 40 steady): soft pacing -- the display link stays at full screen refresh and the callback admits frames by target interval (on a 120 Hz screen on average: 30 = one frame per 4 refreshes, 40 = one per 3; a late frame waits only for the next refresh tick, not a whole slot)
+    if (want == 1) want = 3;   // 模式 1 一律软节拍（原先仅低于 60 的锁定档，目标 60 时节拍对象被定速在 60 Hz）：显示节拍保持屏幕全速刷新，回调按目标间隔放行（120 Hz 屏平均：60 = 每 2 次刷新、40 = 每 3 次刷新、30 = 每 4 次刷新出一帧）。定速模式下帧在拍后 1–3 ms 就绪也要等满一整个档位槽（60 档等 16.7 ms、间隔变 33.3）；软节拍下迟到的帧只等下一个刷新拍（8.3 ms），小迟到的代价减半。判档的自适应周期仍走 HLE 节拍器（avail 把门），与前端目标是两条线，互不影响；取图侧软节拍步长按前端目标算（60 目标 = 2 拍一帧），生产节奏不变 | Mode 1 always uses soft pacing (previously only sub-60 locks; at a 60 target the display link object was ranged at 60 Hz): the link stays at full screen refresh and the callback admits frames by target interval (on a 120 Hz screen on average: 60 = one frame per 2 refreshes, 40 = per 3, 30 = per 4). With a fixed-rate link, a frame ready 1-3 ms after a tick waits a whole tier slot (16.7 ms at tier 60, making a 33.3 ms interval); with soft pacing a late frame waits only for the next refresh tick (8.3 ms), halving the cost of a small overrun. The adaptive judge's period still runs through the HLE pacer (the avail gate) -- a separate line from the front-end target; the acquire-side soft-pacing step is computed from the front-end target (60 target = 2 ticks per frame), so production cadence is unchanged
     if (want == applied && want && want != 2 && g_link) {   // 窗口换了屏 / 屏幕改了刷新率：节拍跟着换到新的整除档 | Window moved to another screen / screen refresh rate changed: pacing switches to the new evenly dividing tier
         double hz = mtl_pace_hz();
         if (hz != applied_hz) { CAMetalDisplayLink *link = g_link; link.preferredFrameRateRange = link_range(want);
