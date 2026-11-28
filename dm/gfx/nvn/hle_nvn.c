@@ -1761,6 +1761,26 @@ NVN(nvnQueuePresentTexture, void, NVNqueue *q, NVNwindow *w, int idx) {
         if (s >= 0) { if (g_pace_per_tab[s].per != period) { o->pace = 0; g_pace_per_tab[s].per = period; } }
         else if (e >= 0) { g_pace_per_tab[e].o = o; g_pace_per_tab[e].per = period; } }
     nvn_pacer pc = {o->pace};
+    // 目标钳制：重基线只管住换档那一瞬，管不住低档位的稳态——游戏生产（约 17–20 ms/帧）跑赢档位节拍
+    // （40 档 25 ms）时，节拍器目标按周期逐帧步进、领先被一帧帧顶着攒，攒满 4 个周期就触发取图重锚，
+    // 清零再攒成死循环（5.5 真机：降 40 后重锚 795 次、领先紧贴 100–115 ms、整场不恢复；60 档生产跑不赢
+    // 节拍故自稳）。出图前把目标钳到 now：slot 恰为 now + 周期、avail 领先恰 2 周期，守住自述的构造界，
+    // 重锚从节拍器领先无从触发；生产不超节拍时 target 本就 ≤ now，钳制不触发、稳态相位不变。
+    // Target clamp: re-basing only covers the instant of a tier change, not the low-tier steady state --
+    // when game production (~17-20 ms/frame) outruns the tier cadence (25 ms at tier 40), the pacer target
+    // steps by one period per present and its lead accumulates frame by frame until it crosses 4 periods
+    // and the acquire side re-anchors, resets, and accumulates again in a limit cycle (measured on device
+    // with 5.5: 795 re-anchors after the step to 40, leads pinned at 100-115 ms, never recovering; tier 60
+    // self-stabilizes only because production cannot outrun its cadence). Clamping the target to now before
+    // the pace call makes the slot exactly now + period and the avail lead exactly 2 periods -- the stated
+    // construction bound -- so pacer lead can never trigger a re-anchor; when production does not outrun
+    // the cadence the target is already <= now and the clamp never fires, leaving the steady-state phase
+    // untouched.
+    if (period && pc.target > now) {
+        static int clamp_log;
+        if (clamp_log < 3) { clamp_log++; LOG("[nvn] 节拍目标钳制（领先 %llu ms → 钳到 now，周期 %llu ms）", (unsigned long long)((pc.target - now) / 1000000ull), (unsigned long long)(period / 1000000ull)); }
+        pc.target = now;
+    }
     uint64_t slot = now + nvn_pace(&pc, now, period);
     o->pace = pc.target;
     if (idx >= 0 && idx < 4) o->avail[idx] = period ? slot + period : 0;
