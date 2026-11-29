@@ -1,0 +1,19 @@
+name: Inject ModLoaderTest
+on: workflow_dispatch
+permissions:
+  contents: write
+jobs:
+  inject:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Download 5.9 IPA
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: gh release download src-b5532b0e9a47-build.4.8 --pattern "D2RMobile-src-b5532b0e9a47-build.4.8.ipa"
+      - name: Inject
+        run: python3 inject.py D2RMobile-src-b5532b0e9a47-build.4.8.ipa ModLoaderTest.dylib D2RMobile-5.9-wing-injected.ipa
+      - name: Publish
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: gh release create modloader-test-5.9 --title "ModLoader inject test (5.9 + ModLoaderTest)" --notes "5.9 wing IPA with ModLoaderTest.dylib injected into the main executable. Install in LiveContainer, launch once, then check Documents/modloader_test.log." D2RMobile-5.9-wing-injected.ipa
