@@ -8,6 +8,8 @@ jobs:
       - name: Build arm64 iOS dylib
         run: |
           clang -target arm64-apple-ios15.0 -dynamiclib -O2 -install_name @rpath/ModLoaderTest.dylib -undefined dynamic_lookup -o ModLoaderTest.dylib ModLoaderTest.c
+          codesign -s - --force ModLoaderTest.dylib
+          codesign -dv ModLoaderTest.dylib || true
           file ModLoaderTest.dylib
           shasum -a 256 ModLoaderTest.dylib
       - uses: actions/upload-artifact@v4
