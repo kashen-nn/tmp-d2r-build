@@ -1535,7 +1535,6 @@ static int g_enc_vis, g_enc_has_vis;   // 本编码器当前的可见性计数�
 static int g_pso_dirty = 1, g_dss_dirty = 1;   // 回放中改了管线 / 深度模板相关状态 | Pipeline / depth-stencil related state was changed during replay
 static uint64_t g_stat_args_enc, g_stat_args_reuse;   // 参数缓冲：新编 / 复用次数 | Argument buffer: new-encode / reuse counts
 static uint64_t g_stat_draw, g_stat_pass, g_bw_load, g_bw_store, g_pass_full_rw, g_udc_saved_bytes;   // 带宽账：附件读入 / 写出字节、全量读写通道数 | Bandwidth ledger: attachment load / store bytes, number of full load-store passes
-static uint64_t g_noshadow_count;   // 删阴影丢弃的绘制数（draw 内累计，只增） | Draws dropped by the no-shadow skip (accumulated in draw, monotonically increasing)
 // DM_NVN_PASSDUMP：逐条记通道附件 / 采样 / 出图（贴图按序号），供离线做数据流分析；P / D / R / S 行的通道号一致（= 开通道后的 g_stat_pass）
 // DM_NVN_PASSDUMP=帧号 或 起-止（含两端）
 // DM_NVN_PASSDUMP: records pass attachments / samples / presents one by one (textures by serial) for offline data-flow analysis; the pass numbers of P / D / R / S lines agree (= g_stat_pass after the pass is opened)
@@ -3475,7 +3474,6 @@ static const uint8_t *g_defer_pend;   // 在 P 区间那一组的 P 区间结束
 static int g_defer_nact, g_defer_natq;   // 活动组数、已到 Q 等回放的组数（热路径只看计数，不逐槽扫） | Number of active groups, number of groups that reached Q and await replay (the hot path only looks at the counts, no per-slot scan)
 static int g_defer_ab = -1, g_defer_ab_on;
 static void draw(const p_draw *dw, const p_draw_idx *di);
-static int rt_is_shadow(const p_set_rt *r);   // 定义在外推段：无颜色附件、深度方形 = 阴影图通道 | Defined in the extrapolation section: no color attachments, square depth = shadow map pass
 static int defer_has_in_p(void) { return g_defer_pend != NULL; }
 static int defer_has_active(void) { return g_defer_nact > 0; }
 static int defer_slot_free(void) { for (int i = 0; i < 4; i++) if (!g_defer_slots[i].active) return i; return -1; }
@@ -4857,14 +4855,6 @@ static void draw(const p_draw *dw, const p_draw_idx *di) {
     if (zskip_can_draw(pr)) {   // 零源跳过：输出恒为 0、写 0 盖 0，这次绘制不改变任何结果（见 zskip_can_draw） | Zero-source skip: the output is always 0, writing 0 over 0, so this draw changes no result (see zskip_can_draw)
         g_zskip_count++; { static int once; if (!once++) MLOG("零源跳过：首例 通道 %llu", g_stat_pass + 1); }
         PD("N %llu 零源跳过", g_stat_pass + 1); return; }
-    // 删阴影（缺省开；DM_NVN_NO_SHADOW=0 恢复）：阴影图通道的绘制全丢，清除照走——通道结束时 rp_flush 会为挂起的清除单开只清通道，
-    // 阴影图里只剩清屏深度，主通道采样处处「未遮挡」= 没有阴影，其余绘制一概不动。放在延迟取走之前：阴影绘制不进延迟表，回放自然也没有。
-    // No shadows (on by default; DM_NVN_NO_SHADOW=0 restores): drop every draw of a shadow map pass, keep its clear -- at pass end rp_flush opens a
-    // clear-only pass for the pending clear, so the shadow map holds only the clear depth and the main pass samples "unoccluded" everywhere = no
-    // shadows; all other draws untouched. Placed before the defer take: shadow draws never enter the defer list, so replays never see them either.
-    { static int noshadow = -1; if (noshadow < 0) { const char *e = getenv("DM_NVN_NO_SHADOW"); noshadow = e ? atoi(e) != 0 : 1; if (noshadow) MLOG("删阴影：阴影图通道只清不画（DM_NVN_NO_SHADOW=0 可恢复）"); }
-      if (noshadow && !g_defer_replaying && R.has_rt && rt_is_shadow(&R.rt)) { g_noshadow_count++; { static int once; if (!once++) MLOG("删阴影：首例 通道 %llu", g_stat_pass + 1); }
-        PD("N %llu 删阴影跳过", g_stat_pass + 1); return; } }
     if (!g_defer_replaying) {
         if (g_defer.active && g_defer.in_p && !g_defer.at_q) { if (defer_take(dw, di)) return; }
     }
