@@ -27,6 +27,7 @@ void dm_host_shutdown(const char *why);   // 宿主优雅退出（dm/host/hle_li
 #include "front.h"                        // front_game_res（全屏输出分辨率） | front_game_res (full-screen output resolution)
 #include "../../host/romfs_validate.h"
 #include "../../host/dm_i18n.h"
+#include "../../host/dm_modload.h"
 static NSString *T(const char *k) { return @(dm_ui(k)); }   // 我们自己的界面文字（中英表 dm/i18n/ui_text.tsv，语言跟原版设置走） | our own UI text (Chinese-English string table dm/i18n/ui_text.tsv, language follows the original game's setting)
 #import <Network/Network.h>
 #include "dm_metal_cache_guard.h"
@@ -623,6 +624,9 @@ static NSString *pack_check(void) {
     }];
 }
 @end
+// dm_modload 的日志回调：一行一条，转给 plog | Log callback for dm_modload: one line per call, forwarded to plog
+static void dm_modload_log(const char *msg) { plog("boot: %s", msg); }
+
 // boot 前提（main() 开头、UIApplicationMain 前做）：存档替换 / 目录 / 环境变量 / cwd——宿主提前装载（dm_host_preload_start）要读这些
 // boot prerequisites (done at the start of main(), before UIApplicationMain): save replacement / directories / environment variables / cwd -- the host's early load (dm_host_preload_start) needs to read these
 static void boot_prepare(void) {
@@ -692,8 +696,28 @@ static void boot_prepare(void) {
         if (on.count && [bundledOverlay.lastPathComponent isEqualToString:@"romfs_overlay"]) plog("boot: 🔴 开关组合 %s 没有对应的覆盖层，按全关启动", [on.allObjects componentsJoinedByString:@"+"].UTF8String);
     }
     if (g_astc_dir) bundledOverlay = [NSString stringWithFormat:@"%@:%@", bundledOverlay, g_astc_dir];   // 第二层：补充包（data/<档名>，覆盖层索引指向它） | Second layer: the Legacy Device Pack (data/<archive name>, which the overlay index points to)
-    if (g_astc_dir || [fm fileExistsAtPath:bundledOverlay]) { setenv("DM_ROMFS_OVERLAY", bundledOverlay.fileSystemRepresentation, 1); plog("boot: RomFS 覆盖层 %s", bundledOverlay.fileSystemRepresentation); }
-    else plog("boot: 🔴 App 内缺 romfs_overlay（底部 UI v4），按原版 HUD 启动");
+    {   // 用户 mod 层（dm/host/dm_modload.c）：Documents/Mods 的散文件在启动时现算成 CASC 覆盖层（缓存于 Documents/ModOverlay，文件没变不重算），拼在所有包内层之前（层序 = 先到先得，用户层最优先）。没有 mod / 转换失败 → 只有原来的包内层，行为与从前一致
+        // User mod layer (dm/host/dm_modload.c): loose files in Documents/Mods are converted on device into a CASC overlay at boot (cached in Documents/ModOverlay, rebuilt only when the files change) and prepended before every bundled layer (layers are first-match-wins, so the user layer takes precedence). No mods / conversion failure -> the bundled layers only, exactly as before
+        char *modLayer = dm_mod_overlay_build(romfs.fileSystemRepresentation,
+                                              [doc stringByAppendingPathComponent:@"Mods"].fileSystemRepresentation,
+                                              [doc stringByAppendingPathComponent:@"ModOverlay"].fileSystemRepresentation,
+                                              dm_modload_log);
+        BOOL haveBundled = g_astc_dir || [fm fileExistsAtPath:bundledOverlay];
+        if (modLayer && haveBundled) {
+            NSString *all = [NSString stringWithFormat:@"%s:%@", modLayer, bundledOverlay];
+            setenv("DM_ROMFS_OVERLAY", all.fileSystemRepresentation, 1);
+            plog("boot: RomFS 覆盖层 %s", all.fileSystemRepresentation);
+        } else if (modLayer) {
+            setenv("DM_ROMFS_OVERLAY", modLayer, 1);
+            plog("boot: RomFS 覆盖层 %s", modLayer);
+        } else if (haveBundled) {
+            setenv("DM_ROMFS_OVERLAY", bundledOverlay.fileSystemRepresentation, 1);
+            plog("boot: RomFS 覆盖层 %s", bundledOverlay.fileSystemRepresentation);
+        } else {
+            plog("boot: 🔴 App 内缺 romfs_overlay（底部 UI v4），按原版 HUD 启动");
+        }
+        free(modLayer);
+    }
     setenv("DM_SAVE", [doc stringByAppendingPathComponent:@"save"].fileSystemRepresentation, 0);
     setenv("DM_TEMP", [doc stringByAppendingPathComponent:@"temp"].fileSystemRepresentation, 0);
     setenv("DM_NVN_SHMAP", [res stringByAppendingPathComponent:@"shader_map.tsv"].fileSystemRepresentation, 0);

@@ -96,6 +96,7 @@ targets:
       - target: RomfsDownloader      # 苹果托管资源包要求的下载扩展（系统缺省实现） | Download extension required by Apple-hosted asset packs (system default implementation)
       - sdk: BackgroundAssets.framework
       - sdk: Network.framework             # iCloud 首次同步看网络通不通（cloud_ios.m first_listing_ok） | iCloud first sync checks whether the network is reachable (cloud_ios.m first_listing_ok)
+      - sdk: libz.tbd                      # dm_modload.c 的 zlib 压缩/解压（用户 mod 的 CASC 覆盖层编码）；gen_build 只带 -framework，系统库要在这里声明 | zlib compression/decompression for dm_modload.c (CASC overlay encoding of user mods); gen_build only forwards -framework entries, so the system library is declared here
     settings:
       PRODUCT_BUNDLE_IDENTIFIER: ${DM_BUNDLE_ID}
       ENABLE_USER_SCRIPT_SANDBOXING: NO              # 构建前脚本「从游戏文件生成资源」要读工程外的 RomFS（沙盒里读不到） | The pre-build script 「从游戏文件生成资源」(Generate assets from game files) needs to read the RomFS outside the project (unreadable inside the sandbox)
@@ -186,6 +187,8 @@ targets:
       - path: Gen/src
       - path: Gen/main/main.c
         compilerFlags: "-Dmain=dm_main"
+    dependencies:
+      - sdk: libz.tbd                      # 与 iOS 目标同：Gen/src 里的 dm_modload.c 要链 zlib | Same as the iOS target: dm_modload.c in Gen/src needs zlib at link time
     info:
       path: Gen/tvos/Info.plist
       properties:
