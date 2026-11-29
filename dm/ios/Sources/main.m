@@ -702,6 +702,7 @@ static void boot_prepare(void) {
         // The converter's base is the bundled overlay (not DM_ROMFS): the player's resource folder holds only data archives and no .build.config (the config the game reads has always come from the bundled overlay, see romfs_validate.c), and vfs-1/vfs-root live in the overlay's archive too. bundledOverlay may be a two-part "layer:pack" string; the config is in the first part
         NSString *modBase = [bundledOverlay componentsSeparatedByString:@":"].firstObject;
         char *modLayer = dm_mod_overlay_build(modBase.fileSystemRepresentation,
+                                              romfs.fileSystemRepresentation,
                                               [doc stringByAppendingPathComponent:@"Mods"].fileSystemRepresentation,
                                               [doc stringByAppendingPathComponent:@"ModOverlay"].fileSystemRepresentation,
                                               dm_modload_log);

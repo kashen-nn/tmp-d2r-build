@@ -17,8 +17,13 @@ extern "C" {
 // into a temporary directory and swaps it into out_dir on success, writing the fingerprint there.
 // Returns a malloc'd copy of out_dir (caller frees); NULL when there are no mods or on any failure — the reason
 // is reported through logfn (which may be NULL) and boot is never aborted.
-char *dm_mod_overlay_build(const char *base_dir, const char *mods_dir, const char *out_dir,
-                           void (*logfn)(const char *msg));
+// romfs_dir = 玩家资源夹（DM_ROMFS）：只用来避让数据档名——新档的 (chunk, archive) 不能与资源夹
+// data/ 里的原版档重名（重名会让原版文件读成乱码，见 dm_modload.c 的 scan_used_locations 注）。
+// 可为 NULL（不避让）。romfs_dir is the player's RomFS folder (DM_ROMFS): used only to avoid archive
+// names — the new archive's (chunk, archive) must not collide with a stock archive in its data/
+// (a collision garbles stock files; see scan_used_locations in dm_modload.c). May be NULL.
+char *dm_mod_overlay_build(const char *base_dir, const char *romfs_dir, const char *mods_dir,
+                           const char *out_dir, void (*logfn)(const char *msg));
 
 #ifdef __cplusplus
 }

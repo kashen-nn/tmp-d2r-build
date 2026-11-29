@@ -1040,44 +1040,58 @@ if (endp == tmp ||!endp || *endp!= 0) return 0;
 return 1;
 }
 
-static void available_location(const char *data_dir, unsigned *out_chunk, unsigned *out_archive) {
+/* 挑一个没人用的 (chunk, archive)：两个目录都要避——基底覆盖层的 data/ 和玩家资源夹的 data/。
+   新档名若与资源夹里某个原版档重名，游戏按 (chunk, archive, offset) 取内容时会先撞上用户层这份，
+   原版住在那个档里的文件全读成乱码（5.11 真机实测：tact zlib 解码失败连发、启动崩）。
+   Pick an unused (chunk, archive) avoiding BOTH data dirs — the base overlay's and the player's
+   RomFS folder's. If the new archive's name collides with a stock archive in the RomFS folder, the
+   guest resolves (chunk, archive, offset) against the user layer first and every stock file living
+   in that archive decodes as garbage (seen on device with 5.11: repeated tact zlib failures, crash). */
+static void scan_used_locations(const char *data_dir, int hard, LocPair **used_io, size_t *n_io, size_t *cap_io) {
 DIR *dir = opendir(data_dir);
-if (!dir) fail("modload: cannot list %s: %s", data_dir, strerror(errno));
-LocPair *used = NULL;
-size_t nused = 0, cap = 0;
+if (!dir) {
+if (hard) fail("modload: cannot list %s: %s", data_dir, strerror(errno));
+return;
+}
 struct dirent *ent;
 while ((ent = readdir(dir))!= NULL) {
 const char *name = ent->d_name;
 size_t n = strlen(name);
-/* glob "??-????????.data": 2 + 1 + 8 + 5 = 16 chars */
 if (n!= 16 || name[2]!= '-' || strcmp(name + 11, ".data")!= 0) continue;
 long chunk, archive;
 if (!parse_loc_field(name, 2, &chunk)) continue;
 if (!parse_loc_field(name + 3, 8, &archive)) continue;
-if (nused == cap) {
-cap = cap? cap * 2: 32;
-used = xrealloc(used, cap * sizeof(LocPair));
+if (*n_io == *cap_io) {
+*cap_io = *cap_io? *cap_io * 2: 32;
+*used_io = xrealloc(*used_io, *cap_io * sizeof(LocPair));
 }
-used[nused].chunk = (unsigned)chunk;
-used[nused].archive = (unsigned long)archive;
-nused++;
+(*used_io)[*n_io].chunk = (unsigned)chunk;
+(*used_io)[*n_io].archive = (unsigned long)archive;
+(*n_io)++;
 }
 closedir(dir);
+}
+
+static void available_location(const char *data_dir, const char *avoid_data_dir, unsigned *out_chunk, unsigned *out_archive) {
+LocPair *used = NULL;
+size_t nused = 0, cap = 0;
+scan_used_locations(data_dir, 1, &used, &nused, &cap);
+if (avoid_data_dir) scan_used_locations(avoid_data_dir, 0, &used, &nused, &cap);
 if (nused) qsort(used, nused, sizeof(LocPair), loc_pair_cmp);
-/* Python: for chunk in 0..255, for archive in 1..: first pair not used. */
 for (unsigned chunk = 0; chunk < 256; chunk++) {
 unsigned long expect = 1;
 for (;;) {
 int taken = 0;
 for (size_t i = 0; i < nused; i++)
-if (used[i].chunk == chunk && used[i].archive == expect) { taken = 1; break;}
-if (!taken) break;
-expect++;
-}
+if (used[i].chunk == chunk && used[i].archive == expect) { taken = 1; break; }
+if (!taken) {
 *out_chunk = chunk;
 *out_archive = (unsigned)expect;
 free(used);
 return;
+}
+expect++;
+}
 }
 free(used);
 fail("modload: no unused data-file location");
@@ -1277,6 +1291,10 @@ static int scan_mods(const char *mods_dir, ModList *out) {
 static void mods_fingerprint(const ModList *l, char hex[33]) {
     Buffer b;
     buf_init(&b);
+    /* 版本行：转换规则变了（如 5.12 的档名避让）必须让旧缓存失效，不能只看 mod 文件本身。
+       Version line: when the conversion rules change (e.g. 5.12's archive-name avoidance), layers
+       cached by older builds must miss even though the mod files themselves are unchanged. */
+    buf_append(&b, "dm_modload-v2\n", 14);
     for (size_t i = 0; i < l->count; i++) {
         char num[128];
         buf_append(&b, l->items[i].logical, strlen(l->items[i].logical));
@@ -1351,7 +1369,7 @@ static void build_ctx_free(BuildCtx *c) {
    成功 0、失败 -1（原因已记日志）；RomFS 原文件只读，绝不改。
    Writes the mods list as an overlay layer under tmp_out. Returns 0 on success,
    -1 on failure (reason already logged); the RomFS is only read, never modified. */
-static int build_layer(const char *base_dir, const ModList *mods, const char *tmp_out) {
+static int build_layer(const char *base_dir, const char *romfs_dir, const ModList *mods, const char *tmp_out) {
     BuildCtx *c = calloc(1, sizeof(BuildCtx));
     if (!c) {
         logmsg("modload: out of memory");
@@ -1412,7 +1430,9 @@ static int build_layer(const char *base_dir, const ModList *mods, const char *tm
     }
 
     unsigned new_chunk, new_archive;
-    available_location(c->data_dir, &new_chunk, &new_archive);
+    char *avoid_dir = romfs_dir? path_join(romfs_dir, "data"): NULL;
+    available_location(c->data_dir, avoid_dir, &new_chunk, &new_archive);
+    free(avoid_dir);
 
     buf_init(&c->new_data);
     Appender app = { &c->new_data, new_chunk, new_archive };
@@ -1558,8 +1578,8 @@ static int write_text_quiet(const char *path, const char *text) {
     return ok ? 0 : -1;
 }
 
-char *dm_mod_overlay_build(const char *base_dir, const char *mods_dir, const char *out_dir,
-                           void (*logfn)(const char *msg)) {
+char *dm_mod_overlay_build(const char *base_dir, const char *romfs_dir, const char *mods_dir,
+                           const char *out_dir, void (*logfn)(const char *msg)) {
     if (!base_dir || !mods_dir || !out_dir) return NULL;
     g_logfn = logfn;
     char *result = NULL;
@@ -1605,7 +1625,7 @@ char *dm_mod_overlay_build(const char *base_dir, const char *mods_dir, const cha
         char *tmp_out = xmalloc(tlen);
         snprintf(tmp_out, tlen, "%s.tmp-%ld", out_dir, (long)getpid());
         rm_rf(tmp_out);
-        if (build_layer(base_dir, &mods, tmp_out) != 0) {
+        if (build_layer(base_dir, romfs_dir, &mods, tmp_out) != 0) {
             rm_rf(tmp_out);
             logmsg("modload: mod 转换失败，这次不用用户层");
             free(tmp_out);
