@@ -698,7 +698,10 @@ static void boot_prepare(void) {
     if (g_astc_dir) bundledOverlay = [NSString stringWithFormat:@"%@:%@", bundledOverlay, g_astc_dir];   // 第二层：补充包（data/<档名>，覆盖层索引指向它） | Second layer: the Legacy Device Pack (data/<archive name>, which the overlay index points to)
     {   // 用户 mod 层（dm/host/dm_modload.c）：Documents/Mods 的散文件在启动时现算成 CASC 覆盖层（缓存于 Documents/ModOverlay，文件没变不重算），拼在所有包内层之前（层序 = 先到先得，用户层最优先）。没有 mod / 转换失败 → 只有原来的包内层，行为与从前一致
         // User mod layer (dm/host/dm_modload.c): loose files in Documents/Mods are converted on device into a CASC overlay at boot (cached in Documents/ModOverlay, rebuilt only when the files change) and prepended before every bundled layer (layers are first-match-wins, so the user layer takes precedence). No mods / conversion failure -> the bundled layers only, exactly as before
-        char *modLayer = dm_mod_overlay_build(romfs.fileSystemRepresentation,
+        // 转换器的基底用包内覆盖层（不是 DM_ROMFS）：玩家资源夹里只有数据档、没有 .build.config（游戏读的配置本来就出自包内覆盖层，见 romfs_validate.c），vfs-1/vfs-root 也在覆盖层的档里。bundledOverlay 可能是「层:补充包」两段式，配置在第一段
+        // The converter's base is the bundled overlay (not DM_ROMFS): the player's resource folder holds only data archives and no .build.config (the config the game reads has always come from the bundled overlay, see romfs_validate.c), and vfs-1/vfs-root live in the overlay's archive too. bundledOverlay may be a two-part "layer:pack" string; the config is in the first part
+        NSString *modBase = [bundledOverlay componentsSeparatedByString:@":"].firstObject;
+        char *modLayer = dm_mod_overlay_build(modBase.fileSystemRepresentation,
                                               [doc stringByAppendingPathComponent:@"Mods"].fileSystemRepresentation,
                                               [doc stringByAppendingPathComponent:@"ModOverlay"].fileSystemRepresentation,
                                               dm_modload_log);

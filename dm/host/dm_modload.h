@@ -7,7 +7,9 @@
 extern "C" {
 #endif
 
-// 扫描 mods_dir 收集 mod 文件（布局约定见 dm_modload.c），对最终清单算指纹与 out_dir/fingerprint.txt 比对：
+// base_dir = 含 data/.build.config 与 vfs-1/vfs-root 所在数据档的目录：设备上是包内覆盖层（玩家资源夹只有
+// 数据档、没有 .build.config），构建/测试时也可以是完整 RomFS。扫描 mods_dir 收集 mod 文件（布局约定见
+// dm_modload.c），对最终清单算指纹与 out_dir/fingerprint.txt 比对：
 // 一致且 out_dir/data/.build.config 在 → 缓存命中，直接返回 out_dir；否则重建到临时目录、成功后换入 out_dir 并写指纹。
 // 返回 malloc 的 out_dir 副本（调用方 free）；无 mod / 任何失败返回 NULL，原因走 logfn（logfn 可为 NULL），绝不 abort。
 // Scans mods_dir for mod files (layout documented in dm_modload.c) and fingerprints the resulting list against
@@ -15,7 +17,7 @@ extern "C" {
 // into a temporary directory and swaps it into out_dir on success, writing the fingerprint there.
 // Returns a malloc'd copy of out_dir (caller frees); NULL when there are no mods or on any failure — the reason
 // is reported through logfn (which may be NULL) and boot is never aborted.
-char *dm_mod_overlay_build(const char *romfs_dir, const char *mods_dir, const char *out_dir,
+char *dm_mod_overlay_build(const char *base_dir, const char *mods_dir, const char *out_dir,
                            void (*logfn)(const char *msg));
 
 #ifdef __cplusplus

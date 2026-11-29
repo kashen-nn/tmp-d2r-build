@@ -1351,7 +1351,7 @@ static void build_ctx_free(BuildCtx *c) {
    成功 0、失败 -1（原因已记日志）；RomFS 原文件只读，绝不改。
    Writes the mods list as an overlay layer under tmp_out. Returns 0 on success,
    -1 on failure (reason already logged); the RomFS is only read, never modified. */
-static int build_layer(const char *romfs_dir, const ModList *mods, const char *tmp_out) {
+static int build_layer(const char *base_dir, const ModList *mods, const char *tmp_out) {
     BuildCtx *c = calloc(1, sizeof(BuildCtx));
     if (!c) {
         logmsg("modload: out of memory");
@@ -1364,7 +1364,7 @@ static int build_layer(const char *romfs_dir, const ModList *mods, const char *t
     }
     g_fail_armed = 1;
 
-    c->data_dir = path_join(romfs_dir, "data");
+    c->data_dir = path_join(base_dir, "data");
     char *config_path = path_join(c->data_dir, ".build.config");
     config_load(config_path, &c->cfg);
     const char *vfs1_value = config_get(&c->cfg, "vfs-1");
@@ -1558,9 +1558,9 @@ static int write_text_quiet(const char *path, const char *text) {
     return ok ? 0 : -1;
 }
 
-char *dm_mod_overlay_build(const char *romfs_dir, const char *mods_dir, const char *out_dir,
+char *dm_mod_overlay_build(const char *base_dir, const char *mods_dir, const char *out_dir,
                            void (*logfn)(const char *msg)) {
-    if (!romfs_dir || !mods_dir || !out_dir) return NULL;
+    if (!base_dir || !mods_dir || !out_dir) return NULL;
     g_logfn = logfn;
     char *result = NULL;
     ModList mods;
@@ -1605,7 +1605,7 @@ char *dm_mod_overlay_build(const char *romfs_dir, const char *mods_dir, const ch
         char *tmp_out = xmalloc(tlen);
         snprintf(tmp_out, tlen, "%s.tmp-%ld", out_dir, (long)getpid());
         rm_rf(tmp_out);
-        if (build_layer(romfs_dir, &mods, tmp_out) != 0) {
+        if (build_layer(base_dir, &mods, tmp_out) != 0) {
             rm_rf(tmp_out);
             logmsg("modload: mod 转换失败，这次不用用户层");
             free(tmp_out);
