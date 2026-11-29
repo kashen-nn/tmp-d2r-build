@@ -1091,6 +1091,10 @@ free(used);
 return;
 }
 expect++;
+/* 档号是文件名里的 8 位十六进制，越界就停，绝不回绕撞回已用档号。
+   Archive numbers live in the file name as 8 hex digits; stop at the limit
+   instead of ever wrapping back into a used number. */
+if (expect > 0xFFFFFFFFUL) break;
 }
 }
 free(used);
@@ -1288,13 +1292,18 @@ static int scan_mods(const char *mods_dir, ModList *out) {
 /* 指纹 = 最终有序清单（逻辑路径 \t 大小 \t mtime 秒.纳秒 \n 逐行）的 MD5。
    Fingerprint = MD5 of the final ordered list, one line per file:
    logical path, TAB, size, TAB, mtime seconds '.' nanoseconds, LF. */
+#define DM_MODLOAD_FP_VERSION "dm_modload-v2\n"
+
 static void mods_fingerprint(const ModList *l, char hex[33]) {
     Buffer b;
     buf_init(&b);
     /* 版本行：转换规则变了（如 5.12 的档名避让）必须让旧缓存失效，不能只看 mod 文件本身。
+       改转换规则时必须同步递增 DM_MODLOAD_FP_VERSION，否则旧坏层会被当成缓存命中。
        Version line: when the conversion rules change (e.g. 5.12's archive-name avoidance), layers
-       cached by older builds must miss even though the mod files themselves are unchanged. */
-    buf_append(&b, "dm_modload-v2\n", 14);
+       cached by older builds must miss even though the mod files themselves are unchanged.
+       Bump DM_MODLOAD_FP_VERSION whenever the conversion rules change, or a stale bad layer
+       will be served from cache. */
+    buf_append(&b, DM_MODLOAD_FP_VERSION, strlen(DM_MODLOAD_FP_VERSION));
     for (size_t i = 0; i < l->count; i++) {
         char num[128];
         buf_append(&b, l->items[i].logical, strlen(l->items[i].logical));
