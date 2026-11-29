@@ -18,6 +18,9 @@ sys.path.insert(0,HERE); import gen_assets; gen_assets.ensure(romfs, overlay_onl
 REPL={'data/hd/global/ui/panel/hud_02/bugbtn.sprite':'base.sprite',            # 借用路径（登记表「当前用途」= 底部 UI v4 底图） | Borrowed path (registry 「当前用途」(current use) = bottom UI v4 base image)
       'data/hd/global/ui/panel/hud_02/front_panel.sprite':'close.sprite',       # 借用路径：局内面板外框右上角的关闭按钮图（NativeHUD/touch/close.png，gen_close_btn.py） | Borrowed path: the close button image at the top-right corner of the in-game panel outer frame (NativeHUD/touch/close.png, gen_close_btn.py)
       'data/global/ui/layouts/controller/hudpanelhd.json':os.path.join(V4,'hud.json')}
+# 光翼（tiny wings by ssipak，Nexus mods/726）：七职业 actor JSON 把一个部件指向原版 holyShield_Trails 模型，背后出白色光带翼；文件在 dm/data/wing/，全是原路径替换、无新模型新贴图 | Light wings: the seven classes' actor JSONs point one component at the stock holyShield_Trails model; files live in dm/data/wing/, plain replacements of existing paths, no new models or textures
+for _wing_cls in ('amazon','assassin','barbarian','druid','necromancer','paladin','sorceress'):
+    REPL['data/hd/character/player/'+_wing_cls+'.json']=os.path.join(HERE,'..','..','data','wing',_wing_cls+'.json')
 with tempfile.TemporaryDirectory() as t:
     # 系统通知框（如改难度后的「游戏难度设为 N…」）：左边 = 七格行最左格（难度格）左外沿，右边 = 最右格（红十字）右外沿，停留 5 秒；高度不动，纵向比原版上移 100 单位（原位 y=-500 压住底栏上方「Lv · 经验」那行）
     # （原版宽 1200 单位居中屏幕、停 10 秒）。几何从 hud_v4_ui/ui.json 的七格算，不手写：布局 1 单位 = 屏高/2160（gen_hud_v4.py 实测），框锚点在屏幕水平中心。
