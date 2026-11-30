@@ -4,7 +4,8 @@
 //
 // Mods 布局：Mods/data/** 是直接层（优先级最低）；Mods/<名>/data/** 各算一个 mod，
 // 子 mod 按名字字典序排列、后者优先（同一逻辑路径以最后一个为准）。不在 data/ 下的文件忽略并记日志。
-// 只支持替换游戏里已有的路径；出现新路径 → 本次转换失败、不用用户层（绝不挡启动）。
+// 替换已有路径之外也支持新增文件（v3 起）：新路径插进 TVFS 路径树（父目录须已存在），
+// 插完自检不过 → 本次转换失败、不用用户层（绝不挡启动）。
 //
 // 与 casc_overlay.py 的一处语义分歧（有意为之）：CFT 条目 +20 的字节是规格串在规格表里的
 // （本游戏数据里取 0/2/4，恰是 "z"/"n"/"b:64K*=n" 在 13 字节规格表中的偏移），
@@ -17,8 +18,9 @@
 // verified byte-for-byte against it on Linux; path -> CFT resolution walks the TVFS path tree (no.psv on device).
 // Layout: Mods/data/** is the direct layer (lowest priority); each Mods/<name>/data/** is one mod, sub-mods in
 // lexicographic name order, later ones win per logical path. Files outside a data/ root are ignored (and logged).
-// Only replacements of existing game paths are supported; a new path fails this build and the user layer is
-// skipped (boot is never blocked).
+// Since v3, files at new paths are also supported: the path is inserted into the TVFS path tree (its parent
+// directory must already exist) and the result is self-checked; a failed check fails this build and the user
+// layer is skipped (boot is never blocked).
 // One deliberate divergence from casc_overlay.py: the byte at CFT entry +20 is the spec string's BYTE OFFSET
 // within the spec table (values 0/2/4 in this game's data, the offsets of "z"/"n"/"b:64K*=n"), which the Python
 // version treats as an INDEX: identical for 'z' (offset 0 == index 0; the only kind the pipeline ever shipped,
@@ -1292,7 +1294,7 @@ static int scan_mods(const char *mods_dir, ModList *out) {
 /* 指纹 = 最终有序清单（逻辑路径 \t 大小 \t mtime 秒.纳秒 \n 逐行）的 MD5。
    Fingerprint = MD5 of the final ordered list, one line per file:
    logical path, TAB, size, TAB, mtime seconds '.' nanoseconds, LF. */
-#define DM_MODLOAD_FP_VERSION "dm_modload-v2\n"
+#define DM_MODLOAD_FP_VERSION "dm_modload-v3\n"
 
 static void mods_fingerprint(const ModList *l, char hex[33]) {
     Buffer b;
@@ -1316,6 +1318,426 @@ static void mods_fingerprint(const ModList *l, char hex[33]) {
     md5(b.data, b.len, digest);
     hex_encode(digest, 16, hex);
     buf_free(&b);
+}
+
+/* ------------------------------------------------------------------ */
+/* TVFS 路径树插入（新增文件）：通用版 add_paths —— 可往已有目录里加文件，  */
+/* 不限「已有目录/新子目录/文件」。算法先在 Python 原型上对真实 TVFS 验证   */
+/* （旧路径集合与叶子逐一不变、新路径叶子正确），此处为其 C 移植。           */
+/* TVFS path-tree insertion (added files): a generalized add_paths that  */
+/* can add files into existing directories, not only into a new          */
+/* subdirectory of an existing one. The algorithm was validated in a     */
+/* Python prototype against the real TVFS (every old path and leaf       */
+/* unchanged, added leaves exact); this is its C port.                   */
+/* ------------------------------------------------------------------ */
+
+typedef struct {
+uint32_t start, end; /* item span; end includes folder content */
+Buffer name;         /* assembled branch name */
+uint32_t value;
+int is_folder;
+uint32_t inner_start, inner_end;
+} Branch;
+
+static void branches_free(Branch *arr, size_t n) {
+for (size_t i = 0; i < n; i++) buf_free(&arr[i].name);
+free(arr);
+}
+
+/* 把一个目录内容区间解析成分支（分支 = 若干续片段 + 第一个带值项），     */
+/* 名字拼装规则与 walk_paths 逐字一致。                                  */
+/* Parse one directory content range into branches (a branch is a run of */
+/* continuation fragments plus the first valued item); name assembly     */
+/* matches walk_paths exactly.                                           */
+static void parse_branches(const uint8_t *tvfs, uint32_t start, uint32_t end, uint32_t tvfs_len,
+                           Branch **out, size_t *outn) {
+Branch *arr = NULL;
+size_t n = 0, cap = 0;
+uint32_t pos = start;
+int in_branch = 0;
+uint32_t bstart = 0;
+Buffer name;
+buf_init(&name);
+while (pos < end) {
+uint32_t p = pos;
+int pre = 0, post = 0, has_value = 0;
+const uint8_t *seg = NULL;
+uint32_t seg_len = 0, value = 0;
+if (p >= tvfs_len) fail("modload: TVFS path tree out of bounds");
+if (tvfs[p] == 0) { pre = 1; p++; }
+if (p >= tvfs_len) fail("modload: TVFS path tree out of bounds");
+if (tvfs[p] != 0xFF) {
+seg_len = tvfs[p];
+seg = tvfs + p + 1;
+if (p + 1 + seg_len > tvfs_len) fail("modload: TVFS path tree out of bounds");
+p += 1 + seg_len;
+}
+if (p >= tvfs_len) fail("modload: TVFS path tree out of bounds");
+if (tvfs[p] == 0) { post = 1; p++; }
+if (p >= tvfs_len) fail("modload: TVFS path tree out of bounds");
+if (tvfs[p] == 0xFF) {
+if (p + 5 > tvfs_len) fail("modload: TVFS path tree out of bounds");
+value = be32(tvfs + p + 1);
+p += 5;
+has_value = 1;
+} else {
+post = 2;
+}
+if (!in_branch) { in_branch = 1; bstart = pos; name.len = 0; }
+if (pre) buf_putc(&name, '/');
+if (seg_len) buf_append(&name, seg, seg_len);
+if (post) buf_putc(&name, '/');
+if (!has_value) { pos = p; continue; }
+if (n == cap) {
+cap = cap ? cap * 2 : 16;
+arr = xrealloc(arr, cap * sizeof(Branch));
+}
+Branch *b = &arr[n++];
+memset(b, 0, sizeof *b);
+b->start = bstart;
+b->name = name;
+buf_init(&name);
+b->value = value;
+if (value & 0x80000000u) {
+uint32_t folder_end = p + (value & 0x7FFFFFFFu) - 4;
+if (folder_end > tvfs_len) fail("modload: TVFS folder out of bounds");
+b->is_folder = 1;
+b->inner_start = p;
+b->inner_end = folder_end;
+b->end = folder_end;
+pos = folder_end;
+} else {
+b->end = p;
+pos = p;
+}
+in_branch = 0;
+}
+if (in_branch) fail("modload: TVFS path tree dangling fragment");
+buf_free(&name);
+*out = arr;
+*outn = n;
+}
+
+/* 把分支头（名字 + 值）按 '/' 分段编码：段间用显式分隔字节，值挂在最后一段。 */
+/* Encode a branch head (name + value), fragmenting at '/' boundaries   */
+/* with explicit separator bytes; the value rides on the last fragment.  */
+static void encode_branch_head(Buffer *out, const uint8_t *name, size_t nlen, uint32_t value) {
+int pre = nlen > 0 && name[0] == '/';
+if (pre) { name++; nlen--; }
+int trailing = nlen > 0 && name[nlen - 1] == '/';
+if (trailing) nlen--;
+size_t i = 0;
+for (;;) {
+size_t j = i;
+while (j < nlen && name[j] != '/') j++;
+if (j - i > 0xFE) fail("modload: 新增路径的名字片段过长");
+if (pre) { buf_putc(out, 0); pre = 0; }
+buf_putc(out, (uint8_t)(j - i));
+buf_append(out, name + i, j - i);
+int last = j >= nlen;
+if (!last || trailing) buf_putc(out, 0);
+if (last) {
+uint8_t vb[5];
+vb[0] = 0xFF;
+put_be32(vb + 1, value);
+buf_append(out, vb, 5);
+return;
+}
+i = j + 1;
+}
+}
+
+typedef struct { const uint8_t *name; size_t len; uint32_t off; } NameOff;
+
+static int nameoff_cmp(const void *a, const void *b) {
+const NameOff *pa = a, *pb = b;
+size_t n = pa->len < pb->len ? pa->len : pb->len;
+int c = n ? memcmp(pa->name, pb->name, n) : 0;
+if (c) return c;
+return pa->len < pb->len ? -1 : pa->len > pb->len ? 1 : 0;
+}
+
+/* casc_overlay.trie_bytes 的移植：{名字: 文件表偏移} → 压缩前缀树编码。  */
+/* Port of casc_overlay.trie_bytes: {name: file-table offset} ->         */
+/* compressed prefix-tree encoding. Items arrive sorted by name.         */
+static void trie_encode(NameOff *items, size_t n, Buffer *out) {
+size_t i = 0;
+while (i < n) {
+size_t j = i + 1;
+while (j < n && items[j].name[0] == items[i].name[0]) j++;
+if (j - i == 1) {
+if (items[i].len > 0xFE) fail("modload: 新增路径的名字片段过长");
+buf_putc(out, (uint8_t)items[i].len);
+buf_append(out, items[i].name, items[i].len);
+uint8_t vb[5];
+vb[0] = 0xFF;
+put_be32(vb + 1, items[i].off);
+buf_append(out, vb, 5);
+} else {
+size_t common = items[i].len;
+for (size_t k = i + 1; k < j; k++) {
+size_t m = 0;
+size_t lim = common < items[k].len ? common : items[k].len;
+while (m < lim && items[i].name[m] == items[k].name[m]) m++;
+common = m;
+}
+for (size_t k = i; k < j; k++)
+if (items[k].len == common) fail("modload: 新增路径：一个文件名是另一个的前缀");
+NameOff *sub = xmalloc((j - i) * sizeof(NameOff));
+for (size_t k = i; k < j; k++) {
+sub[k - i].name = items[k].name + common;
+sub[k - i].len = items[k].len - common;
+sub[k - i].off = items[k].off;
+}
+Buffer subbuf;
+buf_init(&subbuf);
+trie_encode(sub, j - i, &subbuf);
+free(sub);
+if (common > 0xFE) fail("modload: 新增路径的名字片段过长");
+buf_putc(out, (uint8_t)common);
+buf_append(out, items[i].name, common);
+uint8_t vb[5];
+vb[0] = 0xFF;
+put_be32(vb + 1, 0x80000000u | (uint32_t)(subbuf.len + 4));
+buf_append(out, vb, 5);
+buf_append(out, subbuf.data, subbuf.len);
+buf_free(&subbuf);
+}
+i = j;
+}
+}
+
+/* 两名字的最长公共前缀，带回退：任一后缀以 '/' 开头时逐字回退，        */
+/* 保证分组后的后缀不以分隔符打头。                                      */
+/* Longest common prefix with back-off: while either suffix would start  */
+/* with '/', step back one byte, so grouped suffixes never lead with a   */
+/* separator.                                                            */
+static size_t common_prefix(const uint8_t *a, size_t alen, const uint8_t *b, size_t blen) {
+size_t n = alen < blen ? alen : blen;
+size_t i = 0;
+while (i < n && a[i] == b[i]) i++;
+while (i > 0 && ((i < alen && a[i] == '/') || (i < blen && b[i] == '/'))) i--;
+return i;
+}
+
+/* 把一个文件叶子（name → vfs_off）插入内容区间 [start, end)，返回新区间字节。 */
+/* 区间内的目录尺寸字段（包括下钻到的目录）在此修正；区间之外的祖先由调用方  */
+/* 的递归层逐层修正（下钻分支会把 delta 传播到自己的头）。                 */
+/* Insert one file leaf (name -> vfs_off) into content range             */
+/* [start, end) and return the new range bytes. Folder size fields       */
+/* inside the range are fixed here; ancestors outside the range are      */
+/* fixed by the recursion level that descended into them.                */
+static void insert_leaf(const uint8_t *tvfs, uint32_t start, uint32_t end, uint32_t tvfs_len,
+                        const uint8_t *name, size_t nlen, uint32_t vfs_off, Buffer *out, int depth) {
+if (depth > 40) fail("modload: 新增路径嵌套过深");
+Branch *branches = NULL;
+size_t nb = 0;
+parse_branches(tvfs, start, end, tvfs_len, &branches, &nb);
+for (size_t bi = 0; bi < nb; bi++) {
+Branch *b = &branches[bi];
+if (b->name.len == 0 || b->name.data[0] != name[0]) continue;
+if (!b->is_folder) {
+size_t common = common_prefix(b->name.data, b->name.len, name, nlen);
+if (common == 0 || common == b->name.len || common == nlen)
+fail("modload: 新增路径与已有文件名互为前缀: %.*s", (int)nlen, name);
+NameOff pair[2];
+pair[0].name = b->name.data + common; pair[0].len = b->name.len - common; pair[0].off = b->value;
+pair[1].name = name + common; pair[1].len = nlen - common; pair[1].off = vfs_off;
+qsort(pair, 2, sizeof(NameOff), nameoff_cmp);
+Buffer sub;
+buf_init(&sub);
+trie_encode(pair, 2, &sub);
+buf_append(out, tvfs + start, b->start - start);
+encode_branch_head(out, name, common, 0x80000000u | (uint32_t)(sub.len + 4));
+buf_append(out, sub.data, sub.len);
+buf_free(&sub);
+buf_append(out, tvfs + b->end, end - b->end);
+branches_free(branches, nb);
+return;
+}
+if (nlen > b->name.len && memcmp(name, b->name.data, b->name.len) == 0) {
+Buffer new_inner;
+buf_init(&new_inner);
+insert_leaf(tvfs, b->inner_start, b->inner_end, tvfs_len,
+            name + b->name.len, nlen - b->name.len, vfs_off, &new_inner, depth + 1);
+size_t delta = new_inner.len - (b->inner_end - b->inner_start);
+Buffer head;
+buf_init(&head);
+buf_append(&head, tvfs + b->start, b->inner_start - b->start);
+put_be32(head.data + head.len - 4, 0x80000000u | (uint32_t)((b->value & 0x7FFFFFFFu) + delta));
+buf_append(out, tvfs + start, b->start - start);
+buf_append(out, head.data, head.len);
+buf_free(&head);
+buf_append(out, new_inner.data, new_inner.len);
+buf_free(&new_inner);
+buf_append(out, tvfs + b->end, end - b->end);
+branches_free(branches, nb);
+return;
+}
+size_t common = common_prefix(b->name.data, b->name.len, name, nlen);
+if (common == 0 || common == b->name.len || common == nlen)
+fail("modload: 新增路径与已有目录名互为前缀: %.*s", (int)nlen, name);
+Buffer old_block;
+buf_init(&old_block);
+encode_branch_head(&old_block, b->name.data + common, b->name.len - common, b->value);
+buf_append(&old_block, tvfs + b->inner_start, b->inner_end - b->inner_start);
+Buffer leaf_block;
+buf_init(&leaf_block);
+encode_branch_head(&leaf_block, name + common, nlen - common, vfs_off);
+Buffer inner;
+buf_init(&inner);
+if (name[common] < b->name.data[common]) {
+buf_append(&inner, leaf_block.data, leaf_block.len);
+buf_append(&inner, old_block.data, old_block.len);
+} else {
+buf_append(&inner, old_block.data, old_block.len);
+buf_append(&inner, leaf_block.data, leaf_block.len);
+}
+buf_free(&old_block);
+buf_free(&leaf_block);
+buf_append(out, tvfs + start, b->start - start);
+encode_branch_head(out, name, common, 0x80000000u | (uint32_t)(inner.len + 4));
+buf_append(out, inner.data, inner.len);
+buf_free(&inner);
+buf_append(out, tvfs + b->end, end - b->end);
+branches_free(branches, nb);
+return;
+}
+uint32_t at = end;
+for (size_t bi = 0; bi < nb; bi++) {
+if (branches[bi].name.len > 0 && branches[bi].name.data[0] > name[0]) { at = branches[bi].start; break; }
+}
+buf_append(out, tvfs + start, at - start);
+encode_branch_head(out, name, nlen, vfs_off);
+buf_append(out, tvfs + at, end - at);
+branches_free(branches, nb);
+}
+
+typedef struct {
+const char *logical; /* 逻辑路径（借用 mods 清单的字符串，不持有） */
+uint8_t ekey[16];
+uint32_t encoded, content;
+uint32_t leaf; /* 由 tvfs_add_paths 按排序序分配 */
+} AddFile;
+
+static int addfile_cmp(const void *a, const void *b) {
+return strcmp(((const AddFile *)a)->logical, ((const AddFile *)b)->logical);
+}
+
+/* 把 adds 里的新文件加进 TVFS：内容已追加到新数据档（EKey/长已定），这里补
+   容器文件表/文件表条目并把路径插进路径树，最后整体重组 TVFS 并自检
+   （旧路径叶子逐一不变、新路径叶子正确），任一不符即失败。
+   Add the new files in `adds` to the TVFS: their content is already in
+   the new data archive (EKey/sizes known); append their CFT/VFS entries,
+   insert their paths into the path tree, reassemble the TVFS and
+   self-check (every old leaf unchanged, every added leaf exact). */
+static void tvfs_add_paths(Tvfs *t, const TreeFiles *old_tree, AddFile *adds, size_t nadds, uint8_t espec_byte) {
+if (!(t->path_off + t->path_size == t->est_off && t->est_off + t->est_size == t->cft_off &&
+      t->cft_off + t->cft_size == t->vfs_off && t->vfs_off + t->vfs_size == t->vfs.len))
+fail("modload: TVFS 各表不是首尾相接，不认识这种布局");
+int cft_field = offset_field_size(t->cft_size);
+if (offset_field_size(t->cft_size + 25 * (uint32_t)nadds) != cft_field)
+fail("modload: 新增文件过多，容器文件表偏移字段会变宽（未实现）");
+uint32_t vfs_entry = 1 + 4 + 4 + (uint32_t)cft_field;
+qsort(adds, nadds, sizeof(AddFile), addfile_cmp);
+Buffer path;
+buf_init(&path);
+buf_append(&path, t->vfs.data + t->path_off, t->path_size);
+Buffer new_cft, new_vfs;
+buf_init(&new_cft);
+buf_init(&new_vfs);
+for (size_t k = 0; k < nadds; k++) {
+AddFile *a = &adds[k];
+a->leaf = t->vfs_size + (uint32_t)k * vfs_entry;
+buf_append(&new_cft, a->ekey, 16);
+uint8_t num[4];
+put_be32(num, a->encoded);
+buf_append(&new_cft, num, 4);
+buf_putc(&new_cft, espec_byte);
+put_be32(num, a->content);
+buf_append(&new_cft, num, 4);
+buf_putc(&new_vfs, 1);
+put_be32(num, 0);
+buf_append(&new_vfs, num, 4);
+put_be32(num, a->content);
+buf_append(&new_vfs, num, 4);
+uint32_t rel = t->cft_size + (uint32_t)k * 25;
+for (int i = cft_field - 1; i >= 0; i--) num[i] = (uint8_t)(rel >> (8 * (cft_field - 1 - i)));
+buf_append(&new_vfs, num, cft_field);
+Buffer grown;
+buf_init(&grown);
+insert_leaf(path.data, 0, (uint32_t)path.len, (uint32_t)path.len,
+            (const uint8_t *)a->logical, strlen(a->logical), a->leaf, &grown, 0);
+buf_free(&path);
+path = grown;
+}
+Buffer out;
+buf_init(&out);
+buf_append(&out, t->vfs.data, t->path_off);
+uint32_t n_path_off = t->path_off;
+uint32_t n_est_off = n_path_off + (uint32_t)path.len;
+uint32_t n_cft_off = n_est_off + t->est_size;
+uint32_t n_vfs_off = n_cft_off + t->cft_size + (uint32_t)new_cft.len;
+buf_append(&out, path.data, path.len);
+buf_append(&out, t->vfs.data + t->est_off, t->est_size);
+buf_append(&out, t->vfs.data + t->cft_off, t->cft_size);
+buf_append(&out, new_cft.data, new_cft.len);
+buf_append(&out, t->vfs.data + t->vfs_off, t->vfs_size);
+buf_append(&out, new_vfs.data, new_vfs.len);
+put_be32(out.data + 12, n_path_off);
+put_be32(out.data + 16, (uint32_t)path.len);
+put_be32(out.data + 20, n_vfs_off);
+put_be32(out.data + 24, t->vfs_size + (uint32_t)new_vfs.len);
+put_be32(out.data + 28, n_cft_off);
+put_be32(out.data + 32, t->cft_size + (uint32_t)new_cft.len);
+put_be32(out.data + 38, n_est_off);
+buf_free(&path);
+buf_free(&new_cft);
+buf_free(&new_vfs);
+buf_free(&t->vfs);
+t->vfs = out;
+tvfs_parse(t);
+/* 自检：重走新树，旧路径叶子必须逐一不变、新路径叶子必须精确命中。 */
+TreeFiles check;
+memset(&check, 0, sizeof check);
+{
+WalkCtx ctx;
+memset(&ctx, 0, sizeof ctx);
+ctx.tvfs = t->vfs.data;
+buf_init(&ctx.prefix);
+ctx.out = &check;
+walk_paths(&ctx, t->path_off, t->path_off + t->path_size, (uint32_t)t->vfs.len);
+buf_free(&ctx.prefix);
+}
+tree_index_build(&check);
+for (size_t i = 0; i < old_tree->count; i++) {
+const TreeFile *f = tree_lookup(&check, old_tree->items[i].path);
+if (!f || f->leaf != old_tree->items[i].leaf)
+fail("modload: 新增路径自检：原有路径或其文件表位置变了: %s", old_tree->items[i].path);
+}
+for (size_t k = 0; k < nadds; k++) {
+const TreeFile *f = tree_lookup(&check, adds[k].logical);
+if (!f || f->leaf != adds[k].leaf)
+fail("modload: 新增路径自检：新路径叶子不对: %s", adds[k].logical);
+}
+tree_free(&check);
+}
+
+/* 在规格表里找某个规格串（如 "z"）的字节偏移（CFT 条目里存的是偏移）。 */
+/* Find a spec string's byte offset in the encoding spec table (CFT      */
+/* entries store the offset, not an index).                              */
+static uint32_t tvfs_espec_offset(const Tvfs *t, const char *want) {
+uint32_t off = 0;
+while (off < t->est_size) {
+const char *s = (const char *)(t->vfs.data + t->est_off + off);
+size_t room = t->est_size - off;
+size_t len = 0;
+while (len < room && s[len]) len++;
+if (len == strlen(want) && memcmp(s, want, len) == 0) return off;
+off += (uint32_t)len + 1;
+}
+fail("modload: 规格表里找不到规格串: %s", want);
+return 0;
 }
 
 /* ------------------------------------------------------------------ */
@@ -1349,7 +1771,9 @@ typedef struct {
     Buffer new_data;
     Buffer *contents;     /* per mod file */
     size_t ncontents;     /* == mods->count once allocated */
-    uint32_t *positions;  /* per mod file */
+    uint32_t *positions;  /* per mod file (replacements only) */
+    AddFile *adds;        /* mod files whose path is new to the game */
+    size_t nadds;
     char *data_dir;
     char *saved_root;
     char *saved_vfs2;
@@ -1367,6 +1791,7 @@ static void build_ctx_free(BuildCtx *c) {
         free(c->contents);
     }
     free(c->positions);
+free(c->adds);
     free(c->data_dir);
     free(c->saved_root);
     free(c->saved_vfs2);
@@ -1431,10 +1856,21 @@ static int build_layer(const char *base_dir, const char *romfs_dir, const ModLis
     c->contents = calloc(nmods, sizeof(Buffer));
     if (!c->contents) fail("modload: out of memory");
     c->ncontents = nmods;
+    c->adds = calloc(nmods, sizeof(AddFile));
+    if (!c->adds) fail("modload: out of memory");
     for (size_t i = 0; i < nmods; i++) {
         const TreeFile *f = tree_lookup(&c->tree, mods->items[i].logical);
-        if (!f) fail("modload: 路径在游戏里不存在（只支持替换已有文件）: %s", mods->items[i].logical);
-        c->positions[i] = tvfs_cft_position(&c->tvfs, f->leaf);
+        if (f) {
+            c->positions[i] = tvfs_cft_position(&c->tvfs, f->leaf);
+        } else {
+            /* 游戏里没有的路径 = 新增文件，走路径树插入（父目录须已存在）。 */
+            /* A path the game does not have is an added file: it goes     */
+            /* through path-tree insertion (its parent must exist).        */
+            c->positions[i] = UINT32_MAX;
+            c->adds[c->nadds].logical = mods->items[i].logical;
+            c->adds[c->nadds].leaf = (uint32_t)i; /* 临时存 mods 下标，追加内容时用 */
+            c->nadds++;
+        }
         c->contents[i] = read_entire_file(mods->items[i].full);
     }
 
@@ -1448,6 +1884,7 @@ static int build_layer(const char *base_dir, const char *romfs_dir, const ModLis
 
     for (size_t i = 0; i < nmods; i++) {
         uint32_t pos = c->positions[i];
+        if (pos == UINT32_MAX) continue; /* 新增文件，下面单独处理 */
         char espec[64];
         tvfs_espec_at(&c->tvfs, pos, espec, sizeof espec);
         uint8_t ekey[16];
@@ -1455,6 +1892,23 @@ static int build_layer(const char *base_dir, const char *romfs_dir, const ModLis
         appender_append(&app, c->contents[i].data, c->contents[i].len, espec, ekey, &dec, &enc);
         memcpy(c->tvfs.vfs.data + pos, ekey, 16);
         set_cft_sizes(&c->tvfs, pos, enc, dec);
+    }
+
+    if (c->nadds) {
+        /* 新增文件统一用 "z" 规格（裸 zlib，与原版小文件同），内容先追加到新
+           数据档，再把路径插进路径树并整体重组 TVFS（含自检）。
+           Added files all use the "z" spec (raw zlib, like the game's own
+           small files): append their content to the new data archive first,
+           then insert their paths and reassemble the TVFS (self-checked). */
+        uint32_t zoff = tvfs_espec_offset(&c->tvfs, "z");
+        const char *zespec = (const char *)(c->tvfs.vfs.data + c->tvfs.est_off + zoff);
+        for (size_t k = 0; k < c->nadds; k++) {
+            AddFile *a = &c->adds[k];
+            size_t i = a->leaf; /* 分类时暂存的 mods 下标 */
+            appender_append(&app, c->contents[i].data, c->contents[i].len, zespec,
+                            a->ekey, &a->content, &a->encoded);
+        }
+        tvfs_add_paths(&c->tvfs, &c->tree, c->adds, c->nadds, (uint8_t)zoff);
     }
 
     uint8_t new_vfs_ekey[16];
@@ -1537,7 +1991,7 @@ static int build_layer(const char *base_dir, const char *romfs_dir, const ModLis
     buf_free(&outcfg);
 
     g_fail_armed = 0;
-    logmsg("modload: 覆盖层已生成：%zu 个替换，新数据档 %s", nmods, data_name);
+    logmsg("modload: 覆盖层已生成：%zu 个替换、%zu 个新增，新数据档 %s", nmods - c->nadds, c->nadds, data_name);
     build_ctx_free(c);
     return 0;
 }
